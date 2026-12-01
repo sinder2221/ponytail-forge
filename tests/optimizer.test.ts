@@ -1,6 +1,6 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 
-import { EMPTY_OPT, MAX_ROUNDS, advance, applyReply, buildPrompt, closeRound, fieldRows, parseReply, retreat, roundDone, skillBody } from '../hooks/band/optimizer'
+import { EMPTY_OPT, FLASH_QUESTIONS, MAX_OPTIONS, MAX_QUESTIONS, MAX_ROUNDS, advance, applyReply, buildPrompt, closeRound, fieldRows, parseReply, retreat, roundDone, skillBody } from '../hooks/band/optimizer'
 import type { Optimizer } from '../hooks/band/types'
 
 const Q = { title: 'Audience', body: 'Who reads the result?', recommended: 'the finance team', options: ['the finance team', 'the board'] }
@@ -12,10 +12,14 @@ describe('parseReply', () => {
     expect(r).toEqual({ status: 'done', prompt: 'P', note: 'n', assumptions: ['a'] })
   })
 
-  test('keeps at most three questions and drops untitled ones', () => {
-    const questions = [1, 2, 3, 4].map(i => ({ title: `t${i}`, body: 'b', recommended: 'r' }))
-    const r = parseReply(JSON.stringify({ status: 'ask', questions: [{ body: 'no title' }, ...questions] }))
-    expect(r.status === 'ask' && r.questions.length).toBe(3)
+  test('keeps at most MAX_QUESTIONS questions, or the cap it is given, and drops untitled ones', () => {
+    const questions = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(i => ({ title: `t${i}`, body: 'b', recommended: 'r' }))
+    const text = JSON.stringify({ status: 'ask', questions: [{ body: 'no title' }, ...questions] })
+    const r = parseReply(text)
+    expect(r.status === 'ask' && r.questions.length).toBe(MAX_QUESTIONS)
+    expect(r.status === 'ask' && r.questions[0]?.title).toBe('t1')
+    const f = parseReply(text, FLASH_QUESTIONS)
+    expect(f.status === 'ask' && f.questions.length).toBe(FLASH_QUESTIONS)
   })
 
   test('is an error for text without JSON, an empty prompt or no questions', () => {
@@ -28,9 +32,18 @@ describe('parseReply', () => {
 describe('options', () => {
   const ask = (q: unknown) => parseReply(JSON.stringify({ status: 'ask', questions: [q] }))
 
-  test('the recommended answer leads, duplicates go and at most three stay', () => {
-    const r = ask({ title: 't', recommended: 'A', options: ['B', 'A', 'C', 'D'] })
-    expect(r.status === 'ask' && r.questions[0]?.options).toEqual(['A', 'B', 'C'])
+  test('the recommended answer leads, duplicates go and at most MAX_OPTIONS stay', () => {
+    const r = ask({ title: 't', recommended: 'A', options: ['B', 'A', 'C', 'D', 'E', 'F', 'G', 'H'] })
+    expect(r.status === 'ask' && r.questions[0]?.options).toEqual(['A', 'B', 'C', 'D', 'E', 'F'].slice(0, MAX_OPTIONS))
+    expect(r.status === 'ask' && r.questions[0]?.multi).toBe(false)
+  })
+
+  test('a multi question leads with its recommended options, one per line', () => {
+    const r = ask({ title: 't', multi: true, recommended: 'A\nC', options: ['B', 'A', 'C', 'D'] })
+    const q = r.status === 'ask' ? r.questions[0] : undefined
+    expect([q?.multi, q?.recommended, q?.options]).toEqual([true, 'A\nC', ['A', 'C', 'B', 'D']])
+    const bare = ask({ title: 't', multi: true, options: ['B', 'C'] })
+    expect(bare.status === 'ask' && bare.questions[0]?.recommended).toBe('B')
   })
 
   test('without a recommended answer the first option stands in, without options the recommended one is the only choice', () => {
@@ -68,6 +81,36 @@ describe('advance', () => {
     const o = advance(advance(on, false), false)
     expect(o.answers).toEqual(['', ''])
     expect(closeRound(o).rounds[0]?.answers).toEqual(['the finance team (accepted recommendation)', 'one page (accepted recommendation)'])
+  })
+})
+
+describe('multi', () => {
+  const M = { title: 'Done when', body: 'Pick all', multi: true, recommended: 'runs\nlinks', options: ['runs', 'links', 'reviewed', 'shown'] }
+  const on = applyReply(EMPTY_OPT, { status: 'ask', questions: [M, Q] })
+
+  test('the recommended options start ticked', () => {
+    expect(on.chosen).toEqual([0, 1])
+  })
+
+  test('Next on the untouched ticks is an accepted recommendation', () => {
+    const o = advance(advance(on, false), false)
+    expect(o.answers).toEqual(['', ''])
+    expect(closeRound(o).rounds[0]?.answers[0]).toBe('runs\nlinks (accepted recommendation)')
+  })
+
+  test('the ticks, in option order, and the typed text are saved together', () => {
+    const o = advance({ ...on, chosen: [2, 0], custom: ' signed off ' }, false)
+    expect(o.answers[0]).toBe('runs\nreviewed\nsigned off')
+    expect([o.cur, o.choice, o.chosen, o.custom]).toEqual([1, 0, [], ''])
+  })
+
+  test('Back brings the ticks and the typed text back', () => {
+    const o = retreat(advance({ ...on, chosen: [0, 2], custom: 'signed off' }, false))
+    expect([o.cur, o.chosen, o.custom]).toEqual([0, [0, 2], 'signed off'])
+  })
+
+  test('a single question after it has no ticks', () => {
+    expect(advance(on, false).chosen).toEqual([])
   })
 })
 
@@ -204,6 +247,21 @@ describe('rounds', () => {
     expect(buildPrompt(o, true)).toContain('grilled harder')
     expect(buildPrompt(o, true)).not.toContain('No more questions are allowed')
   })
+
+  test('the protocol sets the question cap and explains multi questions', () => {
+    const text = buildPrompt(asking)
+    expect(text).toContain(`at most ${MAX_QUESTIONS}`)
+    expect(text).toContain('"multi":true')
+  })
+
+  test('flash: at most FLASH_QUESTIONS questions and one round', () => {
+    const fast = { ...asking, flash: true }
+    expect(buildPrompt(fast)).toContain(`at most ${FLASH_QUESTIONS}`)
+    expect(buildPrompt(fast)).toContain('quick pass')
+    const once = closeRound(fast)
+    expect(buildPrompt(once)).toContain('No more questions are allowed')
+    expect(buildPrompt(closeRound(asking))).not.toContain('No more questions are allowed')
+  })
 })
 
 describe('applyReply', () => {
@@ -242,14 +300,16 @@ const propOf = async (ui: { find: (m: { key: string }) => Promise<unknown> }, ke
 // The queue is filled again for each surface: hooks can only be registered once per test.
 function model(on: Parameters<Parameters<typeof test>[1]>[1]) {
   const asked: string[] = []
+  const efforts: unknown[] = []
   const replies: unknown[] = []
   on('prompt.read', () => ({ value: { text: 'write a report', cursor: 0 } }))
   on('fs.read', () => ({ value: '---\nname: x\n---\nMethod' }))
   on('model.fork', (_, e) => {
     asked.push(e.prompt)
+    efforts.push(e.effort)
     return { value: replies.shift() }
   })
-  return { asked, replies }
+  return { asked, efforts, replies }
 }
 
 test('one question per screen: Next saves the pick or the typed text, and the last one sends the round', async ($, on) => {
@@ -419,7 +479,7 @@ test('the bar has the same buttons and field in every phase, and the dimmed ones
   for (const surface of SURFACES) {
     replies.push(answered(ask('Audience')), answered(done('Prompt.')))
     const ui = await $.ui.mount({ ...PANE, surface })
-    const bar = async () => (await Promise.all(['go', 'use', 'copy', 'instruction', 'harder'].map(key => ui.find({ key })))).every(x => x !== undefined)
+    const bar = async () => (await Promise.all(['flash', 'go', 'use', 'copy', 'instruction', 'harder'].map(key => ui.find({ key })))).every(x => x !== undefined)
     expect(await bar()).toBe(true)
     // The state outlives the mount, so only the first surface starts with no result.
     if (surface === 'terminal') {
@@ -563,5 +623,58 @@ test('a pasted multi-line answer reaches the model fenced, with its line breaks'
   await ui.input({ key: 'custom', text: 'Dear board,\nHere is the report.', kind: 'change' })
   await ui.press({ key: 'next' })
   expect(asked[1]).toContain('A:\n"""\nDear board,\nHere is the report.\n"""')
+  await ui.unmount()
+})
+
+test('a multi question shows tick boxes with the recommended ones ticked, and sends every tick plus the typed text', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  const { asked, replies } = model(on)
+  const reply = JSON.stringify({ status: 'ask', questions: [{ title: 'Done when', body: 'Pick all', multi: true, recommended: 'runs\nlinks', options: ['runs', 'links', 'reviewed'] }] })
+  for (const surface of SURFACES) {
+    asked.length = 0
+    replies.push(answered(reply), answered(done('P')))
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'go' })
+    expect(await ui.find({ type: 'Text', text: /Vælg alle, der skal gælde/ })).toBeDefined()
+    expect(await propOf(ui, 'opt-0', 'label')).toBe('[x]')
+    expect(await propOf(ui, 'opt-1', 'label')).toBe('[x]')
+    expect(await propOf(ui, 'opt-2', 'label')).toBe('[ ]')
+    await ui.press({ key: 'opt-1' })
+    await ui.press({ key: 'opt-2' })
+    expect(await propOf(ui, 'opt-1', 'label')).toBe('[ ]')
+    expect(await propOf(ui, 'opt-2', 'label')).toBe('[x]')
+    // Typing keeps the ticks: the field adds to them.
+    await ui.input({ key: 'custom', text: 'signed off', kind: 'change' })
+    expect(await propOf(ui, 'opt-0', 'label')).toBe('[x]')
+    await ui.press({ key: 'next' })
+    expect(asked[1]).toContain('A:\n"""\nruns\nreviewed\nsigned off\n"""')
+    await ui.unmount()
+  }
+})
+
+test('the flash button asks for low effort and fewer questions, and survives Start over', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  const { asked, efforts, replies } = model(on)
+  replies.push(answered(done('P')), answered(done('Q')), answered(done('R')), answered(done('S')))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await propOf(ui, 'flash', 'variant')).toBe('secondary')
+  await ui.press({ key: 'go' })
+  expect(efforts[0]).toBe('high')
+  expect(asked[0]).toContain(`at most ${MAX_QUESTIONS}`)
+
+  await ui.press({ key: 'flash' })
+  expect(await propOf(ui, 'flash', 'variant')).toBe('primary')
+  expect(await ui.find({ type: 'Text', text: /Flash/ })).toBeDefined()
+  await ui.press({ key: 'go' })
+  expect(efforts[1]).toBe('low')
+  expect(asked[1]).toContain(`at most ${FLASH_QUESTIONS}`)
+  await ui.press({ key: 'go' })
+  expect(efforts[2]).toBe('low')
+
+  await ui.press({ key: 'flash' })
+  await ui.press({ key: 'go' })
+  expect(efforts[3]).toBe('high')
   await ui.unmount()
 })

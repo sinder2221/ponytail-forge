@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import { boardHtml, tasksFrom } from './board'
-import { EMPTY_OPT, advance, applyReply, buildPrompt, choices, closeRound, fieldRows, parseReply, retreat, roundDone, skillBody } from './optimizer'
+import { EMPTY_OPT, advance, applyReply, buildPrompt, choices, closeRound, fieldRows, parseReply, questionCap, recommendedPicks, retreat, roundDone, skillBody } from './optimizer'
 import type { Band, Optimizer } from './types'
 import type { Col } from './metrics'
 import {
@@ -118,13 +118,13 @@ const PANE = 'optimizer'
 const OPEN = { id: PANE, title: 'Prompt optimizer', focus: true } as const
 
 // One model call for the optimizer: a fork of the session, so the model sees what the conversation already settled.
-async function askModel($: EngineInterface, skill: string, prompt: string, model: string): Promise<string> {
-  const forked = await $.model.fork({ prompt: `${skill}\n\n${prompt}`, effort: 'low' })
+async function askModel($: EngineInterface, skill: string, prompt: string, model: string, effort: 'low' | 'high'): Promise<string> {
+  const forked = await $.model.fork({ prompt: `${skill}\n\n${prompt}`, effort })
   if (forked.isAnswered) return forked.text
   if (forked.reason !== 'nothing-to-fork') throw new Error(`model: ${forked.reason}`)
   // Before the first turn there is no conversation to fork.
   // The default 1024-token cap would cut a long forged prompt off mid-JSON.
-  const r = await $.model.complete({ model, system: skill, prompt, maxTokens: 8000, timeoutMs: 120_000 })
+  const r = await $.model.complete({ model, system: skill, prompt, effort, maxTokens: 8000, timeoutMs: 120_000 })
   if (!r.isAnswered) throw new Error(`model: ${r.reason}`)
   return r.text
 }
@@ -150,14 +150,15 @@ async function step($: EngineInterface, options: Options, push = false, prep: (o
   try {
     const skill = skillBody(await $.fs.read(`${$.plugin.root}/skills/prompt-optimizer/SKILL.md`))
     const model = typeof options.optimizerModel === 'string' && options.optimizerModel !== '' ? options.optimizerModel : 'sonnet'
-    const reply = parseReply(await askModel($, skill, buildPrompt(started, push, revise), model))
+    // Flash thinks less and asks fewer questions; the normal pass thinks hard.
+    const reply = parseReply(await askModel($, skill, buildPrompt(started, push, revise), model, started.flash ? 'low' : 'high'), questionCap(started))
     if (reply.status === 'error') throw new Error(reply.error)
     await update($, optimizer, x => (({ ...EMPTY_OPT, ...x }).run === run ? applyReply({ ...EMPTY_OPT, ...x }, reply) : x))
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err)
     await update($, optimizer, x => {
       const live = { ...EMPTY_OPT, ...x }
-      return live.run === run ? { ...before, run, error, instruction: live.instruction } : x
+      return live.run === run ? { ...before, run, error, instruction: live.instruction, flash: live.flash } : x
     })
   }
 }
@@ -573,8 +574,8 @@ export const register: Register = (on, options) => {
     const optimize = async () => {
       const { text } = await $.prompt.read()
       if (text.trim() === '') return $.ui.toast('Type a draft in the prompt box first')
-      // The comment stays: it belongs to the whole job, not to one run.
-      await step($, options, false, x => ({ ...EMPTY_OPT, on: x.on, run: x.run, original: text, instruction: x.instruction }))
+      // The comment and flash stay: they belong to the whole job, not to one run.
+      await step($, options, false, x => ({ ...EMPTY_OPT, on: x.on, run: x.run, original: text, instruction: x.instruction, flash: x.flash }))
     }
     // The round goes to the model by itself once the last question is answered; a second press finds nothing to send.
     const send = () => step($, options, false, x => (roundDone(x) ? closeRound(x) : undefined))
@@ -635,10 +636,13 @@ export const register: Register = (on, options) => {
         {/* Its own framed block: the border sets it off the pane, and the column's gap keeps it from the content. */}
         <Box flexDirection="column" gap={1} borderStyle="single" borderColor={SLATE} paddingX={1} paddingY={pad}>
           <Box flexDirection="row" alignItems="center" gap={1}>
+            {/* Flash is a toggle: filled while on. It applies from the next model call. */}
+            {btn('flash', '⚡', () => live(x => ({ flash: !x.flash })), true, o.flash)}
             {btn('go', o.phase === 'idle' ? 'Optimize draft' : 'Start over', optimize, true, o.phase === 'idle')}
             {btn('use', 'Use', use, finished)}
             {btn('copy', 'Copy', copy, finished)}
           </Box>
+          {o.flash && <Text dimColor>Flash: hurtigere, højst to spørgsmål i én runde.</Text>}
           <Box flexDirection="column">
             <Text bold>Kommentar</Text>
             <Text dimColor>Formål og ønsket resultat. Indsæt gerne eksempler. Læses i alle runder og kopieres ikke ordret ind i resultatet.</Text>
@@ -666,7 +670,7 @@ export const register: Register = (on, options) => {
         {o.phase === 'idle' && (
           <Box flexDirection="column" gap={1}>
             <Text bold>Ingen prompt endnu</Text>
-            <Text>Skriv et udkast i promptboksen. Panelet stiller få, korte spørgsmål og skriver en skarpere version, som du kan sætte ind igen.</Text>
+            <Text>Skriv et udkast i promptboksen. Panelet stiller de spørgsmål, udkastet kræver, og skriver en skarpere version, som du kan sætte ind igen.</Text>
             <Text dimColor>Spørgsmålene kommer ét ad gangen, med en anbefalet mulighed først.</Text>
           </Box>
         )}
@@ -706,17 +710,23 @@ export const register: Register = (on, options) => {
               {btn('next', lastQuestion ? 'Send' : 'Next', () => next(false), true, true)}
             </Box>
             {q.body !== '' && <Text>{q.body}</Text>}
+            {q.multi && <Text dimColor>Vælg alle, der skal gælde. Tekst i feltet lægges til.</Text>}
             <Box flexDirection="column">
               {choices(q).map((opt, i) => {
-                const picked = !typing && o.choice === i
+                // A multi question ticks and unticks, and typing keeps the ticks; a single one picks one, and typing replaces it.
+                const picked = q.multi ? o.chosen.includes(i) : !typing && o.choice === i
+                const mark = q.multi ? (picked ? '[x]' : '[ ]') : picked ? '(•)' : '( )'
+                const press = q.multi
+                  ? () => live(x => ({ chosen: x.chosen.includes(i) ? x.chosen.filter(n => n !== i) : [...x.chosen, i] }))
+                  : () => live(() => ({ choice: i, custom: '' }))
                 // The text is a Text beside a small pick button, not the button's label: a button cuts its label to one
                 // line and cannot be selected, a Text wraps in full and can be copied.
                 return (
                   <Box key={`o${i}`} flexDirection="row" alignItems="flex-start" gap={1} borderStyle="single" borderColor={picked ? GOLD : SLATE} paddingX={1} paddingY={0}>
-                    <Button key={`opt-${i}`} plain label={picked ? '(•)' : '( )'} onPress={() => live(() => ({ choice: i, custom: '' }))} />
+                    <Button key={`opt-${i}`} plain label={mark} onPress={press} />
                     <Box flexDirection="column" flexGrow={1} flexShrink={1}>
                       <Text bold={picked}>{opt}</Text>
-                      {i === 0 && <Text dimColor>Recommended</Text>}
+                      {recommendedPicks(q).includes(i) && <Text dimColor>Recommended</Text>}
                     </Box>
                   </Box>
                 )
