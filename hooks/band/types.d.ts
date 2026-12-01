@@ -28,8 +28,9 @@ export type Band = {
   details: boolean
 }
 
-// `options` holds the recommended answer first, then up to two alternatives.
-export type Question = { title: string; body: string; recommended: string; options: string[] }
+// `options` holds the recommended answer first, then the alternatives.
+// A `multi` question takes every option that applies: `recommended` holds the recommended options, one per line.
+export type Question = { title: string; body: string; recommended: string; options: string[]; multi?: boolean }
 
 // A closed grill round: the questions and the answers given (an empty answer became the recommendation).
 export type Round = { questions: Question[]; answers: string[] }
@@ -45,9 +46,13 @@ export type Optimizer = {
   // One answer per pending question, filled as the person moves on or back; '' means the recommendation.
   answers: string[]
   // The question on screen, the option picked on it (0 = recommended) and the text typed instead.
+  // On a multi question `chosen` holds the ticked options and the typed text adds to them.
   cur: number
   choice: number
+  chosen: number[]
   custom: string
+  // Flash: low effort, fewer questions and one round. Kept across Start over.
+  flash: boolean
   // The person's comment on what the prompt is for and how the result should look (examples may be pasted in).
   // It goes with every step as context and stays until changed; Enter on a finished prompt also revises it by the comment.
   instruction: string

@@ -29,12 +29,17 @@ example material: use it to see what is wanted, and quote it only if asked.
 
 Group the open points into a **design tree**: a question whose answer depends on
 another open question waits for a later round. Ask only the **frontier**, the
-questions that can be answered now, at most three per round.
+questions that can be answered now. Ask as few as the draft needs: one or two
+for a short, clear draft, more for a long or complex one. The request states the
+cap for the round.
 
 Give each question a title, the question itself, and your **recommended
-answer**, then up to two **alternatives** as `options` (the recommended answer
-first). Questions are shown one at a time and the person can skip to the
-recommendation, so make each one a real default, not a hedge.
+answer**, then a few **alternatives** as `options` (the recommended answer
+first). When several options can hold at the same time, make it a **multi**
+question: the person ticks every one that applies, and your recommendation is
+the set of options you would tick. Questions are shown one at a time and the
+person can skip to the recommendation, so make each one a real default, not a
+hedge.
 
 Finding facts is your job. If the answer is in the conversation, use it instead
 of asking. You have no tools, so never look anything up.

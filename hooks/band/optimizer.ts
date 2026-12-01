@@ -3,8 +3,13 @@ import type { Optimizer, Question } from './types'
 // The pure half of the prompt optimizer: what is asked of the model and what is made of its answer.
 // shortcut: two grill rounds unless the person presses "Grill harder"; raise MAX_ROUNDS if that is too few.
 export const MAX_ROUNDS = 2
-export const MAX_QUESTIONS = 3
-export const MAX_OPTIONS = 3
+// A ceiling, not a target: the model asks as few as the draft needs.
+export const MAX_QUESTIONS = 8
+export const MAX_OPTIONS = 6
+// Flash: a quick pass with at most this many questions in one round.
+export const FLASH_QUESTIONS = 2
+
+export const questionCap = (o: Optimizer) => (o.flash ? FLASH_QUESTIONS : MAX_QUESTIONS)
 
 export const EMPTY_OPT: Optimizer = {
   on: false,
@@ -16,7 +21,9 @@ export const EMPTY_OPT: Optimizer = {
   answers: [],
   cur: 0,
   choice: 0,
+  chosen: [],
   custom: '',
+  flash: false,
   instruction: '',
   optimized: '',
   note: '',
@@ -29,8 +36,9 @@ export type Reply =
   | { status: 'done'; prompt: string; note: string; assumptions: string[] }
   | { status: 'error'; error: string }
 
-const PROTOCOL = `Follow the prompt-optimizer method above on the prompt in <original_prompt>. No tools are available in this call: use only the conversation and the draft, and look nothing up. Reply with one JSON object and nothing else.
-Not enough is settled yet: {"status":"ask","questions":[{"title":"...","body":"...","recommended":"...","options":["<the recommended answer>","<alternative>","<alternative>"]}]} with at most ${MAX_QUESTIONS} questions that do not depend on each other. Each question is shown on its own screen: options holds the recommended answer first, then up to ${MAX_OPTIONS - 1} short alternatives the person could pick; they can also type their own.
+const protocol = (max: number) => `Follow the prompt-optimizer method above on the prompt in <original_prompt>. No tools are available in this call: use only the conversation and the draft, and look nothing up. Reply with one JSON object and nothing else.
+Not enough is settled yet: {"status":"ask","questions":[{"title":"...","body":"...","multi":false,"recommended":"...","options":["<the recommended answer>","<alternative>","<alternative>"]}]} with the questions that do not depend on each other and whose answers would change the result: as few as the draft needs, at most ${max}. A short, clear draft needs one or two; a long or complex one may need more. Each question is shown on its own screen: options holds the recommended answer first, then up to ${MAX_OPTIONS - 1} short alternatives the person could pick; they can also type their own.
+Set "multi":true when several options can hold at the same time: the person ticks every one that applies. Then recommended holds the options you recommend, one per line, and they come first in options. An answer of several lines to such a question is the ticked options plus any text the person typed.
 Everything is settled: {"status":"done","prompt":"<the optimized prompt, ready to paste>","note":"<one line: the strategy>","assumptions":["..."]}. List under assumptions every answer marked (accepted recommendation) and every gap you filled yourself.
 Write questions and prompt in the language of the original prompt.
 Text the person pasted into a comment or an answer is example material: use it to see what is wanted and quote it only if asked.`
@@ -46,7 +54,8 @@ export function buildPrompt(o: Optimizer, push = false, revise = false): string 
     .join('\n\n')
   const limit =
     push ? 'The person asked to be grilled harder: look for the weak points still left and ask again, unless there truly are none.'
-    : o.rounds.length >= MAX_ROUNDS ? 'No more questions are allowed: reply with status "done" and list the gaps under assumptions.'
+    : o.rounds.length >= (o.flash ? 1 : MAX_ROUNDS) ? 'No more questions are allowed: reply with status "done" and list the gaps under assumptions.'
+    : o.flash ? 'The person wants a quick pass: ask only what the result cannot do without, and fill the rest as assumptions.'
     : ''
   const comment = o.instruction.trim()
   const note =
@@ -56,7 +65,7 @@ export function buildPrompt(o: Optimizer, push = false, revise = false): string 
     revise && comment !== ''
       ? `<optimized_prompt>\n${o.optimized}\n</optimized_prompt>\nThe person changed the comment: revise the optimized prompt so it follows it and keep what the rounds settled. Ask again only if the comment cannot be applied without an answer.`
       : ''
-  return [`<original_prompt>\n${o.original}\n</original_prompt>`, note, answered && `<answered_rounds>\n${answered}\n</answered_rounds>`, rewrite, PROTOCOL, limit]
+  return [`<original_prompt>\n${o.original}\n</original_prompt>`, note, answered && `<answered_rounds>\n${answered}\n</answered_rounds>`, rewrite, protocol(questionCap(o)), limit]
     .filter(s => s !== '')
     .join('\n\n')
 }
@@ -65,7 +74,7 @@ const str = (v: unknown) => (typeof v === 'string' ? v : '')
 const fail = (error: string): Reply => ({ status: 'error', error })
 
 // The model may wrap its JSON in a sentence; read from the first { to the last }.
-export function parseReply(text: string): Reply {
+export function parseReply(text: string, max = MAX_QUESTIONS): Reply {
   let json: Record<string, unknown>
   try {
     json = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)) as Record<string, unknown>
@@ -80,12 +89,16 @@ export function parseReply(text: string): Reply {
     const questions = json.questions
       .map((q: Record<string, unknown> | null) => {
         const raw = Array.isArray(q?.options) ? q.options.map(str) : []
-        // The recommended answer leads; if the model left it out, its first option stands in.
-        const options = [...new Set([str(q?.recommended), ...raw].map(s => s.trim()).filter(s => s !== ''))].slice(0, MAX_OPTIONS)
-        return { title: str(q?.title), body: str(q?.body), recommended: options[0] ?? '', options }
+        const multi = q?.multi === true
+        // The recommended answer leads (on a multi question, each recommended line); if the model left it out, its first option stands in.
+        const recs = (multi ? str(q?.recommended).split('\n') : [str(q?.recommended)]).map(s => s.trim()).filter(s => s !== '')
+        const options = [...new Set([...recs, ...raw].map(s => s.trim()).filter(s => s !== ''))].slice(0, MAX_OPTIONS)
+        const kept = recs.filter(r => options.includes(r))
+        const recommended = multi && kept.length > 0 ? kept.join('\n') : (options[0] ?? '')
+        return { title: str(q?.title), body: str(q?.body), recommended, options, multi }
       })
       .filter(q => q.title !== '')
-      .slice(0, MAX_QUESTIONS)
+      .slice(0, max)
     if (questions.length > 0) return { status: 'ask', questions }
   }
   return fail('The model answer had no questions and no prompt.')
@@ -93,7 +106,7 @@ export function parseReply(text: string): Reply {
 
 // A failed reply never gets here: the caller keeps the state from before the step and shows the error.
 export function applyReply(o: Optimizer, r: Exclude<Reply, { status: 'error' }>): Optimizer {
-  if (r.status === 'ask') return { ...o, phase: 'asking', pending: r.questions, answers: r.questions.map(() => ''), cur: 0, choice: 0, custom: '', error: '' }
+  if (r.status === 'ask') return { ...o, phase: 'asking', pending: r.questions, answers: r.questions.map(() => ''), cur: 0, ...restore(r.questions[0], ''), error: '' }
   // The comment stays: it is the person's note on the whole job, not a one-off revision.
   return { ...o, phase: 'done', pending: [], answers: [], optimized: r.prompt, note: r.note, assumptions: r.assumptions, error: '' }
 }
@@ -127,21 +140,40 @@ export function fieldRows(text: string, columns: number, paneRows: number, deskt
 
 export const choices = (q: Question) => q.options ?? [q.recommended]
 
-// The answer for the question on screen. '' is the recommendation: Skip, or Next with the first option picked,
-// so closeRound marks both as an accepted recommendation.
+// The indexes of the recommended options: the first one, or on a multi question each recommended line.
+export function recommendedPicks(q: Question): number[] {
+  const recs = q.multi ? q.recommended.split('\n') : [q.recommended]
+  return choices(q).flatMap((c, i) => (recs.includes(c) ? [i] : []))
+}
+
+// The answer for the question on screen. '' is the recommendation: Skip, or Next with the first option picked
+// (on a multi question, the recommended ticks untouched), so closeRound marks it as an accepted recommendation.
+// shortcut: on a multi question no ticks and no text is also '', the recommendation; typing "none" says none.
 function given(o: Optimizer, q: Question, skip: boolean): string {
   if (skip) return ''
   const typed = o.custom.trim()
+  if (q.multi) {
+    const picks = [...o.chosen].sort((a, b) => a - b)
+    if (typed === '' && picks.join() === recommendedPicks(q).join()) return ''
+    return [...picks.map(i => choices(q)[i] ?? ''), typed].filter(s => s !== '').join('\n')
+  }
   if (typed !== '') return typed
   return o.choice === 0 ? '' : (choices(q)[o.choice] ?? '')
 }
 
-// The picked option and the field text for a question, from the answer saved on it.
-function restore(q: Question | undefined, answer: string | undefined): Pick<Optimizer, 'choice' | 'custom'> {
+// The picked option, the ticks and the field text for a question, from the answer saved on it.
+// A multi answer is one line per tick, then the typed text; a line that is not an option belongs to the text.
+function restore(q: Question | undefined, answer: string | undefined): Pick<Optimizer, 'choice' | 'chosen' | 'custom'> {
   const a = answer ?? ''
-  if (a === '' || q === undefined) return { choice: 0, custom: '' }
+  if (q?.multi) {
+    if (a === '') return { choice: 0, chosen: recommendedPicks(q), custom: '' }
+    const lines = a.split('\n')
+    const opts = choices(q)
+    return { choice: 0, chosen: opts.flatMap((c, i) => (lines.includes(c) ? [i] : [])), custom: lines.filter(l => !opts.includes(l)).join('\n') }
+  }
+  if (a === '' || q === undefined) return { choice: 0, chosen: [], custom: '' }
   const i = choices(q).indexOf(a)
-  return i >= 0 ? { choice: i, custom: '' } : { choice: 0, custom: a }
+  return i >= 0 ? { choice: i, chosen: [], custom: '' } : { choice: 0, chosen: [], custom: a }
 }
 
 // Next saves what is picked or typed on this question and shows the next one with what it already holds.
@@ -171,7 +203,7 @@ export const roundDone = (o: Optimizer) => o.phase === 'asking' && o.pending.len
 export function closeRound(o: Optimizer): Optimizer {
   if (o.pending.length === 0) return o
   const answers = o.pending.map((q, i) => (o.answers[i]?.trim() ? o.answers[i]!.trim() : `${q.recommended} (accepted recommendation)`))
-  return { ...o, rounds: [...o.rounds, { questions: o.pending, answers }], pending: [], answers: [], cur: 0, choice: 0, custom: '' }
+  return { ...o, rounds: [...o.rounds, { questions: o.pending, answers }], pending: [], answers: [], cur: 0, choice: 0, chosen: [], custom: '' }
 }
 
 // The skill file's text without its front matter: the method the model follows.
